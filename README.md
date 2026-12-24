@@ -81,13 +81,26 @@ BrightLoop-odoo/
    source venv/bin/activate  # On Windows: venv\Scripts\activate
    ```
 
-`.github/workflows/billing-cron.yml` calls
-`POST /api/v1/internal/billing/run` daily at 01:00 UTC with the
-`X-Internal-Token` header, looping until `remaining = 0`. Required repo
-secrets: `API_BASE_URL`, `INTERNAL_JOB_TOKEN`. The same workflow then runs
-`POST /api/v1/internal/notifications/run` to send due reminders.
-`.github/workflows/notification-retries.yml` checks for due email retries
-every 15 minutes.
+## Automation (CI and deployment jobs)
+
+CI checks the backend using an isolated SQLite database, validates the job runner
+with mocked API responses, and builds the Vite frontend on every pull request
+and push to main. No deployment credentials or paid services are needed.
+
+The billing and notification workflows retain their schedules (daily at
+01:00 UTC for recurring billing, every 15 minutes for notification retries).
+Live execution is **disabled by default** until repository variable
+`ENABLE_LIVE_JOBS` is explicitly set to `true`. Scheduled runs record a paused
+status until then. In Actions, manually run either workflow with the default
+`run_live: false` to exercise the runner with mocked responses; only check
+`run_live` after confirming the intended deployment and accepting that it can
+generate invoices or send email.
+
+Live runs require repository secrets `API_BASE_URL` (HTTPS origin, without
+`/api/v1`) and `INTERNAL_JOB_TOKEN` (the backend's internal job token).
+The script validates configuration, limits billing to 20 batches, refuses
+redirects, logs counts rather than response bodies, and reports incomplete
+or failed delivery/billing rather than treating a malformed response as success.
 
 ## Email notifications
 
@@ -127,7 +140,7 @@ while stub providers are configured.
    (Render Shell, CI, or locally with `DATABASE_URL` set).
 4. **Cron**: set GitHub secrets `API_BASE_URL` (e.g.
    `https://brightloop-api.onrender.com`) and `INTERNAL_JOB_TOKEN` (same value
-   as the Render env var) for the billing and notification workflows.
+   as the Render env var) for the billing and notification workflows. Verify the deployment and then set repository variable `ENABLE_LIVE_JOBS=true` if scheduled execution is desired.
 
 ---
 
