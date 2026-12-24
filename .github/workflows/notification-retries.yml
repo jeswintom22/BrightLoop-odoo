@@ -1,33 +1,49 @@
+# Live deployment automation is opt-in. No production calls happen by default.
 name: notification-retries
 
 on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
+    inputs:
+      run_live:
+        description: Run against the configured live API (may generate invoices or send email)
+        type: boolean
+        default: false
 
-env:
-  API_BASE_URL: ${{ secrets.API_BASE_URL }}
-  INTERNAL_JOB_TOKEN: ${{ secrets.INTERNAL_JOB_TOKEN }}
+permissions:
+  contents: read
 
 jobs:
-  retry-notifications:
+  verify:
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.run_live }}
     runs-on: ubuntu-latest
     steps:
-      - name: Retry eligible failed email deliveries
-        shell: bash
-        run: |
-          set -euo pipefail
-          response=$(curl -sS -w '\n%{http_code}' -X POST \
-            "$API_BASE_URL/api/v1/internal/notifications/retries" \
-            -H "X-Internal-Token: $INTERNAL_JOB_TOKEN")
-          http_code=$(tail -n1 <<< "$response")
-          body=$(head -n -1 <<< "$response")
-          echo "$body"
-          if [ "$http_code" -ne 200 ]; then
-            echo "::error::notification retry run failed with HTTP $http_code"
-            exit 1
-          fi
-          failed=$(jq -r '.failed // 0' <<< "$body")
-          if [ "$failed" -gt 0 ]; then
-            echo "::warning::$failed notification delivery attempt(s) failed again"
-          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s scripts -v
+
+  paused:
+    if: ${{ github.event_name == 'schedule' && vars.ENABLE_LIVE_JOBS != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Live jobs are paused. Set ENABLE_LIVE_JOBS=true after configuring the intended deployment." >> "$GITHUB_STEP_SUMMARY"
+
+  live:
+    if: ${{ (github.event_name == 'schedule' && vars.ENABLE_LIVE_JOBS == 'true') || (github.event_name == 'workflow_dispatch' && inputs.run_live) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    concurrency:
+      group: brightloop-internal-${{ github.workflow }}
+      cancel-in-progress: false
+    env:
+      API_BASE_URL: ${{ secrets.API_BASE_URL }}
+      INTERNAL_JOB_TOKEN: ${{ secrets.INTERNAL_JOB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/run_internal_job.py retries

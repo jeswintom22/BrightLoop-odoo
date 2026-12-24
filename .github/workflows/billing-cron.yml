@@ -1,69 +1,49 @@
-# Scheduled recurring billing — see docs/architecture.md §6.B/§9.
-# Calls the secured internal endpoint on the deployed API. The endpoint is
-# idempotent (unique subscription+period constraint), so retries/double
-# triggers are safe. Loops while `remaining > 0` for large due-sets.
-
+# Live deployment automation is opt-in. No production calls happen by default.
 name: billing-cron
 
 on:
   schedule:
-    - cron: "0 1 * * *" # daily 01:00 UTC
-  workflow_dispatch: # manual trigger from the Actions tab
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+    inputs:
+      run_live:
+        description: Run against the configured live API (may generate invoices or send email)
+        type: boolean
+        default: false
 
-env:
-  API_BASE_URL: ${{ secrets.API_BASE_URL }}
-  INTERNAL_JOB_TOKEN: ${{ secrets.INTERNAL_JOB_TOKEN }}
+permissions:
+  contents: read
 
 jobs:
-  run-billing:
+  verify:
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.run_live }}
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger recurring billing run
-        shell: bash
-        run: |
-          set -euo pipefail
-          for i in $(seq 1 20); do
-            echo "=== billing run batch $i ==="
-            response=$(curl -sS -w '\n%{http_code}' -X POST \
-              "$API_BASE_URL/api/v1/internal/billing/run" \
-              -H "X-Internal-Token: $INTERNAL_JOB_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d '{}')
-            http_code=$(tail -n1 <<< "$response")
-            body=$(head -n -1 <<< "$response")
-            echo "$body"
-            if [ "$http_code" -ne 200 ]; then
-              echo "::error::billing run failed with HTTP $http_code"
-              exit 1
-            fi
-            remaining=$(jq -r '.remaining // 0' <<< "$body")
-            failed=$(jq -r '.failed // 0' <<< "$body")
-            if [ "$failed" -gt 0 ]; then
-              echo "::warning::$failed subscription(s) failed to bill — check billing_runs.errors"
-            fi
-            if [ "$remaining" -le 0 ]; then
-              echo "All due subscriptions billed."
-              exit 0
-            fi
-          done
-          echo "::error::billing did not finish after 20 batches"
-          exit 1
-      - name: Trigger scheduled notifications
-        shell: bash
-        run: |
-          set -euo pipefail
-          response=$(curl -sS -w '\n%{http_code}' -X POST \
-            "$API_BASE_URL/api/v1/internal/notifications/run" \
-            -H "X-Internal-Token: $INTERNAL_JOB_TOKEN")
-          http_code=$(tail -n1 <<< "$response")
-          body=$(head -n -1 <<< "$response")
-          echo "$body"
-          if [ "$http_code" -ne 200 ]; then
-            echo "::error::notification run failed with HTTP $http_code"
-            exit 1
-          fi
-          failed=$(jq -r '.failed // 0' <<< "$body")
-          if [ "$failed" -gt 0 ]; then
-            echo "::error::$failed notification(s) failed; check notification history"
-            exit 1
-          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s scripts -v
+
+  paused:
+    if: ${{ github.event_name == 'schedule' && vars.ENABLE_LIVE_JOBS != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Live jobs are paused. Set ENABLE_LIVE_JOBS=true after configuring the intended deployment." >> "$GITHUB_STEP_SUMMARY"
+
+  live:
+    if: ${{ (github.event_name == 'schedule' && vars.ENABLE_LIVE_JOBS == 'true') || (github.event_name == 'workflow_dispatch' && inputs.run_live) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    concurrency:
+      group: brightloop-internal-${{ github.workflow }}
+      cancel-in-progress: false
+    env:
+      API_BASE_URL: ${{ secrets.API_BASE_URL }}
+      INTERNAL_JOB_TOKEN: ${{ secrets.INTERNAL_JOB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/run_internal_job.py billing
